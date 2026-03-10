@@ -8,7 +8,6 @@
 - `github.com/r6m/gopay/providers/idpay`: IDPay provider driver.
 - `github.com/r6m/gopay/providers/payping`: PayPing provider driver.
 - `github.com/r6m/gopay/providers/zarinpal`: Zarinpal provider driver.
-- `github.com/r6m/gopay`: includes root-level `StartHTTP`/`CompleteHTTP` helpers for start/callback flows.
 
 ## Install
 
@@ -66,58 +65,7 @@ func main() {
 }
 ```
 
-## HTTP Flow Helpers (Root Package)
-
-```go
-package main
-
-import (
-	"context"
-	"encoding/json"
-	"errors"
-	"net/http"
-
-	"github.com/r6m/gopay"
-)
-
-func startHandler(w http.ResponseWriter, r *http.Request) {
-	_, err := gopay.StartHTTP(context.Background(), w, r, gopay.StartHTTPInput{
-		ProviderName: "idpay",
-		Redirect:     true,
-		Payment: gopay.CreatePaymentInput{
-			Amount:      200000,
-			CallbackURL: "https://merchant.example/callback",
-			Description: "order #1002",
-			OrderID:     "1002",
-		},
-	})
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-}
-
-func callbackHandler(w http.ResponseWriter, r *http.Request) {
-	out, err := gopay.CompleteHTTP(context.Background(), r, gopay.CompleteHTTPInput{
-		ProviderName: "idpay",
-		Payment: gopay.VerifyPaymentInput{
-			Amount: 200000,
-		},
-	})
-	if err != nil {
-		if errors.Is(err, gopay.ErrVerificationFailed) {
-			http.Error(w, "payment failed", http.StatusUnprocessableEntity)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	_ = json.NewEncoder(w).Encode(out)
-}
-```
-
-## gRPC Usage Pattern
+## Service Integration Pattern
 
 Use core provider methods directly inside your gRPC service methods.
 
