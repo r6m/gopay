@@ -1,4 +1,4 @@
-package idpay_test
+package zarinpal_test
 
 import (
 	"context"
@@ -9,54 +9,53 @@ import (
 	"time"
 
 	"github.com/r6m/gopay"
-	"github.com/r6m/gopay/idpay"
+	"github.com/r6m/gopay/providers/zarinpal"
 )
 
 func TestProviderCreateAndVerify(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/payment":
+		case "/request.json":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"pid-1","link":"https://idpay.ir/p/pid-1"}`))
-		case "/payment/verify":
+			_, _ = w.Write([]byte(`{"data":{"authority":"A0001","fee":0},"errors":{}}`))
+		case "/verify.json":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":100,"track_id":"trk-1","payment":{"card_no":"6037********1234","fee":10}}`))
+			_, _ = w.Write([]byte(`{"data":{"code":100,"ref_id":"12345","card_pan":"6274******0000","fee":10},"errors":{}}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
+	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL))
 	createOut, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
-		OrderID:     "order-1",
 		Description: "desc",
 	})
 	if err != nil {
 		t.Fatalf("CreatePayment() error = %v", err)
 	}
-	if createOut.PaymentID != "pid-1" {
+	if createOut.PaymentID != "A0001" {
 		t.Fatalf("unexpected payment id: %s", createOut.PaymentID)
 	}
 
 	verifyOut, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{
-		PaymentID: "pid-1",
+		PaymentID: "A0001",
 		Amount:    1000,
 	})
 	if err != nil {
 		t.Fatalf("VerifyPayment() error = %v", err)
 	}
-	if !verifyOut.Succeeded || verifyOut.TransactionID != "trk-1" {
+	if !verifyOut.Succeeded || verifyOut.TransactionID != "12345" {
 		t.Fatalf("unexpected verify output: %+v", verifyOut)
 	}
 }
 
 func TestProviderInvalidConfig(t *testing.T) {
 	t.Helper()
-	p := idpay.New("")
+	p := zarinpal.New("")
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -69,12 +68,12 @@ func TestProviderInvalidConfig(t *testing.T) {
 func TestProviderNon200MapsToUpstreamUnavailable(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":"boom"}`))
 	}))
 	defer srv.Close()
 
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
+	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -89,12 +88,12 @@ func TestProviderTimeoutMapsToUpstreamUnavailable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"pid-1","link":"https://idpay.ir/p/pid-1"}`))
+		_, _ = w.Write([]byte(`{"data":{"authority":"A0001","fee":0},"errors":{}}`))
 	}))
 	defer srv.Close()
 
 	client := &http.Client{Timeout: 10 * time.Millisecond}
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL), idpay.WithHTTPClient(client))
+	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL), zarinpal.WithHTTPClient(client))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -108,11 +107,11 @@ func TestProviderInvalidPayloadMapsToUpstreamUnavailable(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id"`))
+		_, _ = w.Write([]byte(`{"data"`))
 	}))
 	defer srv.Close()
 
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
+	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",

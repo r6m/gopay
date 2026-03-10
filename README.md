@@ -5,9 +5,9 @@
 ## Packages
 
 - `github.com/r6m/gopay`: core contracts, typed inputs/outputs, registry, errors.
-- `github.com/r6m/gopay/idpay`: IDPay provider driver.
-- `github.com/r6m/gopay/payping`: PayPing provider driver.
-- `github.com/r6m/gopay/zarinpal`: Zarinpal provider driver.
+- `github.com/r6m/gopay/providers/idpay`: IDPay provider driver.
+- `github.com/r6m/gopay/providers/payping`: PayPing provider driver.
+- `github.com/r6m/gopay/providers/zarinpal`: Zarinpal provider driver.
 - `github.com/r6m/gopay`: includes root-level `StartHTTP`/`CompleteHTTP` helpers for start/callback flows.
 
 ## Install
@@ -28,9 +28,9 @@ import (
 	"log"
 
 	"github.com/r6m/gopay"
-	"github.com/r6m/gopay/idpay"
-	"github.com/r6m/gopay/payping"
-	"github.com/r6m/gopay/zarinpal"
+	"github.com/r6m/gopay/providers/idpay"
+	"github.com/r6m/gopay/providers/payping"
+	"github.com/r6m/gopay/providers/zarinpal"
 )
 
 func main() {

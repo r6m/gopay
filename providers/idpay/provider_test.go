@@ -1,4 +1,4 @@
-package payping_test
+package idpay_test
 
 import (
 	"context"
@@ -9,26 +9,26 @@ import (
 	"time"
 
 	"github.com/r6m/gopay"
-	"github.com/r6m/gopay/payping"
+	"github.com/r6m/gopay/providers/idpay"
 )
 
 func TestProviderCreateAndVerify(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v2/pay":
+		case "/payment":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":"pay-token-1"}`))
-		case "/v2/pay/verify":
+			_, _ = w.Write([]byte(`{"id":"pid-1","link":"https://idpay.ir/p/pid-1"}`))
+		case "/payment/verify":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"refid":"ref-1","cardno":"6274******0000","amount":1000}`))
+			_, _ = w.Write([]byte(`{"status":100,"track_id":"trk-1","payment":{"card_no":"6037********1234","fee":10}}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	p := payping.New("test-token", payping.WithBaseURL(srv.URL))
+	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
 	createOut, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -38,25 +38,25 @@ func TestProviderCreateAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreatePayment() error = %v", err)
 	}
-	if createOut.PaymentID != "pay-token-1" {
+	if createOut.PaymentID != "pid-1" {
 		t.Fatalf("unexpected payment id: %s", createOut.PaymentID)
 	}
 
 	verifyOut, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{
-		ReferenceID: "pay-token-1",
-		Amount:      1000,
+		PaymentID: "pid-1",
+		Amount:    1000,
 	})
 	if err != nil {
 		t.Fatalf("VerifyPayment() error = %v", err)
 	}
-	if !verifyOut.Succeeded || verifyOut.TransactionID != "ref-1" {
+	if !verifyOut.Succeeded || verifyOut.TransactionID != "trk-1" {
 		t.Fatalf("unexpected verify output: %+v", verifyOut)
 	}
 }
 
 func TestProviderInvalidConfig(t *testing.T) {
 	t.Helper()
-	p := payping.New("")
+	p := idpay.New("")
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -74,7 +74,7 @@ func TestProviderNon200MapsToUpstreamUnavailable(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := payping.New("token", payping.WithBaseURL(srv.URL))
+	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -89,12 +89,12 @@ func TestProviderTimeoutMapsToUpstreamUnavailable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":"pay-token-1"}`))
+		_, _ = w.Write([]byte(`{"id":"pid-1","link":"https://idpay.ir/p/pid-1"}`))
 	}))
 	defer srv.Close()
 
 	client := &http.Client{Timeout: 10 * time.Millisecond}
-	p := payping.New("token", payping.WithBaseURL(srv.URL), payping.WithHTTPClient(client))
+	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL), idpay.WithHTTPClient(client))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -108,11 +108,11 @@ func TestProviderInvalidPayloadMapsToUpstreamUnavailable(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code"`))
+		_, _ = w.Write([]byte(`{"id"`))
 	}))
 	defer srv.Close()
 
-	p := payping.New("token", payping.WithBaseURL(srv.URL))
+	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
