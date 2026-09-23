@@ -2,6 +2,7 @@ package idpay_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,13 @@ func TestProviderCreateAndVerify(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"id":"pid-1","link":"https://idpay.ir/p/pid-1"}`))
 		case "/payment/verify":
+			var body struct {
+				ID      string `json:"id"`
+				OrderID string `json:"order_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID != "pid-1" || body.OrderID != "order-1" {
+				t.Errorf("unexpected verify request: %+v, %v", body, err)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"status":100,"track_id":"trk-1","payment":{"card_no":"6037********1234","fee":10}}`))
 		default:
@@ -28,7 +36,7 @@ func TestProviderCreateAndVerify(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
+	p := newProvider(t, "test-api-key", idpay.WithBaseURL(srv.URL))
 	createOut, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -44,25 +52,55 @@ func TestProviderCreateAndVerify(t *testing.T) {
 
 	verifyOut, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{
 		PaymentID: "pid-1",
+		OrderID:   "order-1",
 		Amount:    1000,
 	})
 	if err != nil {
 		t.Fatalf("VerifyPayment() error = %v", err)
 	}
-	if !verifyOut.Succeeded || verifyOut.TransactionID != "trk-1" {
+	if verifyOut.TransactionID != "trk-1" || verifyOut.AlreadyVerified {
 		t.Fatalf("unexpected verify output: %+v", verifyOut)
 	}
 }
 
 func TestProviderInvalidConfig(t *testing.T) {
 	t.Helper()
-	p := idpay.New("")
-	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
-		Amount:      1000,
-		CallbackURL: "https://example.com/callback",
-	})
+	_, err := idpay.New("")
 	if !errors.Is(err, gopay.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig, got: %v", err)
+	}
+}
+
+func TestVerifyRequiresPaymentAndOrderIDs(t *testing.T) {
+	p := newProvider(t, "test-api-key")
+	_, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{PaymentID: "pid-1"})
+	if !errors.Is(err, gopay.ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest, got %v", err)
+	}
+}
+
+func TestVerifyAlreadyVerified(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":101,"track_id":1234567890123456789}`))
+	}))
+	defer srv.Close()
+	p := newProvider(t, "test-api-key", idpay.WithBaseURL(srv.URL))
+	out, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{PaymentID: "pid-1", OrderID: "order-1"})
+	if err != nil || !out.AlreadyVerified || out.TransactionID != "1234567890123456789" {
+		t.Fatalf("unexpected repeat verification: out=%+v err=%v", out, err)
+	}
+}
+
+func TestCreatePaymentRejectedByGateway(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"bad request"}`))
+	}))
+	defer srv.Close()
+	p := newProvider(t, "test-api-key", idpay.WithBaseURL(srv.URL))
+	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{Amount: 1000, CallbackURL: "https://example.com/callback", OrderID: "order-1"})
+	if !errors.Is(err, gopay.ErrProviderRejected) {
+		t.Fatalf("expected ErrProviderRejected, got %v", err)
 	}
 }
 
@@ -74,10 +112,11 @@ func TestProviderNon200MapsToUpstreamUnavailable(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
+	p := newProvider(t, "test-api-key", idpay.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
+		OrderID:     "order-1",
 	})
 	if !errors.Is(err, gopay.ErrUpstreamUnavailable) {
 		t.Fatalf("expected ErrUpstreamUnavailable, got: %v", err)
@@ -94,10 +133,11 @@ func TestProviderTimeoutMapsToUpstreamUnavailable(t *testing.T) {
 	defer srv.Close()
 
 	client := &http.Client{Timeout: 10 * time.Millisecond}
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL), idpay.WithHTTPClient(client))
+	p := newProvider(t, "test-api-key", idpay.WithBaseURL(srv.URL), idpay.WithHTTPClient(client))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
+		OrderID:     "order-1",
 	})
 	if !errors.Is(err, gopay.ErrUpstreamUnavailable) {
 		t.Fatalf("expected ErrUpstreamUnavailable, got: %v", err)
@@ -112,12 +152,22 @@ func TestProviderInvalidPayloadMapsToUpstreamUnavailable(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := idpay.New("test-api-key", idpay.WithBaseURL(srv.URL))
+	p := newProvider(t, "test-api-key", idpay.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
+		OrderID:     "order-1",
 	})
 	if !errors.Is(err, gopay.ErrUpstreamUnavailable) {
 		t.Fatalf("expected ErrUpstreamUnavailable, got: %v", err)
 	}
+}
+
+func newProvider(t *testing.T, apiKey string, options ...idpay.Option) *idpay.Provider {
+	t.Helper()
+	p, err := idpay.New(apiKey, options...)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return p
 }

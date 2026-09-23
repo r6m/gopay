@@ -2,22 +2,21 @@ package gopay
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
 
-// Provider creates and verifies payments for a specific gateway.
+// Provider creates and verifies payments for a gateway. Applications that need
+// runtime selection can keep their configured providers in a local map.
 type Provider interface {
-	// Name returns the unique provider name used in the global registry.
-	Name() string
 	// CreatePayment starts a new payment request in the upstream gateway.
 	CreatePayment(ctx context.Context, input CreatePaymentInput) (*CreatePaymentOutput, error)
-	// VerifyPayment verifies a payment callback or reference in the upstream gateway.
+	// VerifyPayment confirms a payment with the upstream gateway.
 	VerifyPayment(ctx context.Context, input VerifyPaymentInput) (*VerifyPaymentOutput, error)
 }
 
-// CreatePaymentInput is the normalized input for payment creation.
+// CreatePaymentInput contains the shared fields used to create a payment.
 type CreatePaymentInput struct {
 	Amount      int64
 	CallbackURL string
@@ -41,35 +40,26 @@ func (in CreatePaymentInput) Validate() error {
 type CreatePaymentOutput struct {
 	PaymentID   string
 	RedirectURL string
-	Raw         map[string]string
+	Raw         json.RawMessage
 }
 
-// VerifyPaymentInput is the normalized input for payment verification.
+// VerifyPaymentInput contains the identifiers and amount saved at creation,
+// plus any reference supplied by the gateway callback. Each provider validates
+// the fields it needs. Amount is in the same unit passed to CreatePayment.
 type VerifyPaymentInput struct {
-	PaymentID   string
-	ReferenceID string
-	Amount      int64
-	Raw         map[string]string
+	PaymentID         string // ID returned by CreatePayment.
+	OrderID           string // Merchant order ID supplied at creation.
+	CallbackReference string // Reference supplied by the gateway callback, if any.
+	Amount            int64  // Original payment amount; required by some gateways.
 }
 
-// Validate validates VerifyPaymentInput.
-func (in VerifyPaymentInput) Validate() error {
-	if strings.TrimSpace(in.PaymentID) == "" && strings.TrimSpace(in.ReferenceID) == "" {
-		return fmt.Errorf("payment_id or reference_id is required: %w", ErrInvalidRequest)
-	}
-	if in.Amount < 0 {
-		return fmt.Errorf("amount cannot be negative: %w", ErrInvalidRequest)
-	}
-	return nil
-}
-
-// VerifyPaymentOutput is the normalized output for payment verification.
+// VerifyPaymentOutput is returned only when the gateway confirms payment.
 type VerifyPaymentOutput struct {
-	Succeeded     bool
-	TransactionID string
-	CardPan       string
-	Fee           int64
-	Raw           map[string]string
+	TransactionID   string
+	AlreadyVerified bool // The gateway reports that this payment was verified earlier.
+	CardPan         string
+	Fee             int64
+	Raw             json.RawMessage
 }
 
 // ProviderError contains structured upstream/provider operation details.
@@ -100,6 +90,9 @@ func (e *ProviderError) Error() string {
 		parts = append(parts, fmt.Sprintf("http_status=%d", e.HTTPStatus))
 	}
 	if len(parts) == 0 {
+		if e.Err == nil {
+			return "provider error"
+		}
 		return e.Err.Error()
 	}
 	if e.Err == nil {
@@ -114,12 +107,4 @@ func (e *ProviderError) Unwrap() error {
 		return nil
 	}
 	return e.Err
-}
-
-// Is lets ProviderError match both itself and wrapped sentinels.
-func (e *ProviderError) Is(target error) bool {
-	if target == nil {
-		return e == nil
-	}
-	return errors.Is(e.Err, target)
 }

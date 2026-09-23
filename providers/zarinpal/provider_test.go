@@ -2,6 +2,7 @@ package zarinpal_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,13 @@ func TestProviderCreateAndVerify(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":{"authority":"A0001","fee":0},"errors":{}}`))
 		case "/verify.json":
+			var body struct {
+				Authority string `json:"authority"`
+				Amount    int64  `json:"amount"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Authority != "A0001" || body.Amount != 1000 {
+				t.Errorf("unexpected verify request: %+v, %v", body, err)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":{"code":100,"ref_id":"12345","card_pan":"6274******0000","fee":10},"errors":{}}`))
 		default:
@@ -28,7 +36,7 @@ func TestProviderCreateAndVerify(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL))
+	p := newProvider(t, "merchant-1", zarinpal.WithBaseURL(srv.URL))
 	createOut, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -48,20 +56,36 @@ func TestProviderCreateAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyPayment() error = %v", err)
 	}
-	if !verifyOut.Succeeded || verifyOut.TransactionID != "12345" {
+	if verifyOut.TransactionID != "12345" || verifyOut.AlreadyVerified {
 		t.Fatalf("unexpected verify output: %+v", verifyOut)
 	}
 }
 
 func TestProviderInvalidConfig(t *testing.T) {
 	t.Helper()
-	p := zarinpal.New("")
-	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
-		Amount:      1000,
-		CallbackURL: "https://example.com/callback",
-	})
+	_, err := zarinpal.New("")
 	if !errors.Is(err, gopay.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig, got: %v", err)
+	}
+}
+
+func TestVerifyRequiresPaymentIDAndAmount(t *testing.T) {
+	p := newProvider(t, "merchant-1")
+	_, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{PaymentID: "A0001"})
+	if !errors.Is(err, gopay.ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest, got %v", err)
+	}
+}
+
+func TestVerifyAlreadyVerified(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"code":101,"ref_id":12345},"errors":{}}`))
+	}))
+	defer srv.Close()
+	p := newProvider(t, "merchant-1", zarinpal.WithBaseURL(srv.URL))
+	out, err := p.VerifyPayment(context.Background(), gopay.VerifyPaymentInput{PaymentID: "A0001", Amount: 1000})
+	if err != nil || !out.AlreadyVerified || out.TransactionID != "12345" {
+		t.Fatalf("unexpected repeat verification: out=%+v err=%v", out, err)
 	}
 }
 
@@ -73,7 +97,7 @@ func TestProviderNon200MapsToUpstreamUnavailable(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL))
+	p := newProvider(t, "merchant-1", zarinpal.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -93,7 +117,7 @@ func TestProviderTimeoutMapsToUpstreamUnavailable(t *testing.T) {
 	defer srv.Close()
 
 	client := &http.Client{Timeout: 10 * time.Millisecond}
-	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL), zarinpal.WithHTTPClient(client))
+	p := newProvider(t, "merchant-1", zarinpal.WithBaseURL(srv.URL), zarinpal.WithHTTPClient(client))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -111,7 +135,7 @@ func TestProviderInvalidPayloadMapsToUpstreamUnavailable(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := zarinpal.New("merchant-1", zarinpal.WithBaseURL(srv.URL))
+	p := newProvider(t, "merchant-1", zarinpal.WithBaseURL(srv.URL))
 	_, err := p.CreatePayment(context.Background(), gopay.CreatePaymentInput{
 		Amount:      1000,
 		CallbackURL: "https://example.com/callback",
@@ -119,4 +143,13 @@ func TestProviderInvalidPayloadMapsToUpstreamUnavailable(t *testing.T) {
 	if !errors.Is(err, gopay.ErrUpstreamUnavailable) {
 		t.Fatalf("expected ErrUpstreamUnavailable, got: %v", err)
 	}
+}
+
+func newProvider(t *testing.T, merchantID string, options ...zarinpal.Option) *zarinpal.Provider {
+	t.Helper()
+	p, err := zarinpal.New(merchantID, options...)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return p
 }
