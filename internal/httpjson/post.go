@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/r6m/gopay"
+	"github.com/r6m/gopay/v2"
 )
 
 const maxResponseBytes = 1 << 20
@@ -18,7 +18,7 @@ const maxResponseBytes = 1 << 20
 // ValidateBaseURL checks the endpoint override before it is used in a request.
 func ValidateBaseURL(baseURL string) error {
 	u, err := url.Parse(baseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return fmt.Errorf("invalid base URL: %w", gopay.ErrInvalidConfig)
 	}
 	return nil
@@ -77,14 +77,18 @@ func Post(ctx context.Context, client *http.Client, url string, headers http.Hea
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req)
+	// API redirects are never payment redirects. Do not forward merchant keys to
+	// another endpoint, even when the caller supplies a client that follows redirects.
+	safeClient := *client
+	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, nil, fmt.Errorf("send request: %w", ctx.Err())
 		}
 		return 0, nil, fmt.Errorf("send request: %w: %w", gopay.ErrUpstreamUnavailable, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
@@ -96,11 +100,17 @@ func Post(ctx context.Context, client *http.Client, url string, headers http.Hea
 	if len(body) > maxResponseBytes {
 		return resp.StatusCode, nil, fmt.Errorf("response exceeds %d bytes: %w", maxResponseBytes, gopay.ErrUpstreamUnavailable)
 	}
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return resp.StatusCode, body, nil
 	}
 	if err := json.Unmarshal(body, output); err != nil {
 		return resp.StatusCode, body, fmt.Errorf("decode response: %w: %w", gopay.ErrUpstreamUnavailable, err)
 	}
 	return resp.StatusCode, body, nil
+}
+
+// ValidRedirectURL accepts absolute HTTPS redirect links without credentials.
+func ValidRedirectURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
 }

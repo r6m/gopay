@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/r6m/gopay"
+	"github.com/r6m/gopay/v2"
 )
 
 func TestProviderErrorIsAndAs(t *testing.T) {
@@ -26,15 +26,15 @@ func TestProviderErrorIsAndAs(t *testing.T) {
 	}
 }
 
-func TestCreatePaymentInputValidate(t *testing.T) {
+func TestCreateInputValidate(t *testing.T) {
 	tests := []struct {
 		name  string
-		input gopay.CreatePaymentInput
+		input gopay.CreateInput
 		valid bool
 	}{
-		{"valid", gopay.CreatePaymentInput{Amount: 1000, CallbackURL: "https://example.com/callback"}, true},
-		{"zero amount", gopay.CreatePaymentInput{CallbackURL: "https://example.com/callback"}, false},
-		{"missing callback", gopay.CreatePaymentInput{Amount: 1000}, false},
+		{"valid", gopay.CreateInput{AmountIRR: 1000, CallbackURL: "https://example.com/callback"}, true},
+		{"zero amount", gopay.CreateInput{CallbackURL: "https://example.com/callback"}, false},
+		{"missing callback", gopay.CreateInput{AmountIRR: 1000}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

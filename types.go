@@ -1,65 +1,97 @@
+// Package gopay normalizes Iranian payment gateways. All public amounts are IRR.
 package gopay
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 )
 
-// Provider creates and verifies payments for a gateway. Applications that need
-// runtime selection can keep their configured providers in a local map.
+// Unit describes a provider's wire amount unit; public amounts always use IRR.
+type Unit string
+
+const (
+	UnitIRR   Unit = "IRR"
+	UnitToman Unit = "IRT"
+)
+
+// Provider owns payment protocol details. Applications own configuration storage,
+// gateway selection, intent authentication and exactly-once settlement.
 type Provider interface {
-	// CreatePayment starts a new payment request in the upstream gateway.
-	CreatePayment(ctx context.Context, input CreatePaymentInput) (*CreatePaymentOutput, error)
-	// VerifyPayment confirms a payment with the upstream gateway.
-	VerifyPayment(ctx context.Context, input VerifyPaymentInput) (*VerifyPaymentOutput, error)
+	NativeUnit() Unit
+	AmountStepIRR() int64
+	CreatePayment(context.Context, CreateInput) (*Payment, error)
+	ParseCallback(*http.Request) (*Callback, error)
+	VerifyPayment(context.Context, Payment, Callback) (*Verification, error)
 }
 
-// CreatePaymentInput contains the shared fields used to create a payment.
-type CreatePaymentInput struct {
-	Amount      int64
+// CreateInput contains shared payment fields. AmountIRR is always Iranian rials.
+type CreateInput struct {
+	AmountIRR   int64
 	CallbackURL string
 	Description string
 	OrderID     string
 	Metadata    map[string]string
 }
 
-// Validate validates CreatePaymentInput.
-func (in CreatePaymentInput) Validate() error {
-	if in.Amount <= 0 {
-		return fmt.Errorf("amount must be greater than zero: %w", ErrInvalidRequest)
+func (in CreateInput) Validate() error {
+	if in.AmountIRR <= 0 {
+		return fmt.Errorf("amount must be positive: %w", ErrInvalidRequest)
 	}
-	if strings.TrimSpace(in.CallbackURL) == "" {
-		return fmt.Errorf("callback url is required: %w", ErrInvalidRequest)
+	u, err := url.Parse(in.CallbackURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("absolute HTTP callback URL required: %w", ErrInvalidRequest)
 	}
 	return nil
 }
 
-// CreatePaymentOutput is the normalized output for payment creation.
-type CreatePaymentOutput struct {
-	PaymentID   string
-	RedirectURL string
-	Raw         json.RawMessage
+// Payment is the immutable creation record. Persist it server-side along with the
+// gateway configuration version, and supply that same record to verification.
+type Payment struct {
+	Provider    string `json:"provider"`
+	PaymentID   string `json:"paymentId"`
+	OrderID     string `json:"orderId"`
+	AmountIRR   int64  `json:"amountIRR"`
+	RedirectURL string `json:"redirectURL"`
 }
 
-// VerifyPaymentInput contains the identifiers and amount saved at creation,
-// plus any reference supplied by the gateway callback. Each provider validates
-// the fields it needs. Amount is in the same unit passed to CreatePayment.
-type VerifyPaymentInput struct {
-	PaymentID         string // ID returned by CreatePayment.
-	OrderID           string // Merchant order ID supplied at creation.
-	CallbackReference string // Reference supplied by the gateway callback, if any.
-	Amount            int64  // Original payment amount; required by some gateways.
+type CallbackStatus string
+
+const (
+	// CallbackPending is a callback reporting success, awaiting network verification.
+	CallbackPending  CallbackStatus = "pending"
+	CallbackCanceled CallbackStatus = "canceled"
+)
+
+// Callback is untrusted parsed data. Only VerifyPayment can confirm payment.
+type Callback struct {
+	PaymentID string         `json:"paymentId"`
+	OrderID   string         `json:"orderId"`
+	Reference string         `json:"reference"`
+	Status    CallbackStatus `json:"status"`
 }
 
-// VerifyPaymentOutput is returned only when the gateway confirms payment.
-type VerifyPaymentOutput struct {
-	TransactionID   string
-	AlreadyVerified bool // The gateway reports that this payment was verified earlier.
-	CardPan         string
-	Fee             int64
-	Raw             json.RawMessage
+// Verification is returned only after upstream confirmation. Repeat verification
+// does not authorize another credit: applications enforce settlement uniqueness.
+type Verification struct {
+	TransactionID   string `json:"transactionId"`
+	AlreadyVerified bool   `json:"alreadyVerified"`
+	CardPan         string `json:"cardPan,omitempty"`
+	FeeIRR          int64  `json:"feeIRR"`
+}
+
+// ValidatePayment rejects wrong provider records and malformed callback states.
+// Provider adapters additionally enforce their protocol's correlation fields.
+func ValidatePayment(provider string, payment Payment, callback Callback) error {
+	if payment.Provider != provider || strings.TrimSpace(payment.PaymentID) == "" || payment.AmountIRR <= 0 {
+		return fmt.Errorf("invalid saved payment: %w", ErrInvalidRequest)
+	}
+	if callback.Status != CallbackPending {
+		return fmt.Errorf("callback is not awaiting verification: %w", ErrInvalidRequest)
+	}
+	return nil
 }
 
 // ProviderError contains structured upstream/provider operation details.

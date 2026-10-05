@@ -3,13 +3,22 @@ package payping
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/r6m/gopay"
-	"github.com/r6m/gopay/internal/httpjson"
+	"github.com/r6m/gopay/v2"
+	"github.com/r6m/gopay/v2/internal/callback"
+	"github.com/r6m/gopay/v2/internal/httpjson"
 )
+
+// NativeUnit is the amount unit used on this provider API.
+const NativeUnit = gopay.UnitToman
+
+// AmountStepIRR is the exact amount increment accepted by the provider.
+const AmountStepIRR int64 = 10
 
 const defaultBaseURL = "https://api.payping.ir"
 
@@ -60,64 +69,141 @@ func WithBaseURL(baseURL string) Option {
 // Name returns the provider name.
 func (p *Provider) Name() string { return "payping" }
 
+// NativeUnit describes the wire amount unit.
+func (p *Provider) NativeUnit() gopay.Unit { return NativeUnit }
+
+// AmountStepIRR describes the accepted public amount increment.
+func (p *Provider) AmountStepIRR() int64 { return AmountStepIRR }
+
 // CreatePayment starts a new payment in PayPing.
-func (p *Provider) CreatePayment(ctx context.Context, input gopay.CreatePaymentInput) (*gopay.CreatePaymentOutput, error) {
+func (p *Provider) CreatePayment(ctx context.Context, input gopay.CreateInput) (*gopay.Payment, error) {
 	if err := input.Validate(); err != nil {
 		return nil, gopay.NewProviderError(p.Name(), "create_payment", "invalid_input", 0, err)
 	}
+	if strings.TrimSpace(input.OrderID) == "" || input.AmountIRR%AmountStepIRR != 0 || input.AmountIRR/AmountStepIRR > math.MaxInt32 {
+		return nil, gopay.NewProviderError(p.Name(), "create_payment", "invalid_amount_or_order", 0, gopay.ErrInvalidRequest)
+	}
 	request := map[string]any{
-		"amount":      input.Amount,
+		"amount":      input.AmountIRR / AmountStepIRR,
 		"returnUrl":   input.CallbackURL,
 		"description": input.Description,
 		"clientRefId": input.OrderID,
 	}
 	var response struct {
-		Code json.RawMessage `json:"code"`
+		Code   string `json:"paymentCode"`
+		URL    string `json:"url"`
+		Amount int64  `json:"amount"`
 	}
-	status, raw, err := httpjson.Post(ctx, p.client, p.baseURL+"/v2/pay", p.headers(), request, &response)
+	status, _, err := httpjson.Post(ctx, p.client, p.baseURL+"/v3/pay", p.headers(), request, &response)
 	if err != nil {
 		return nil, gopay.NewProviderError(p.Name(), "create_payment", "request_failed", status, err)
 	}
-	if status >= http.StatusBadRequest {
+	if status != http.StatusOK {
 		return nil, gopay.NewProviderError(p.Name(), "create_payment", "http_error", status, httpjson.CreateStatusError(status))
 	}
-	code := httpjson.ScalarString(response.Code)
-	if code == "" {
+	code := response.Code
+	if code == "" || !httpjson.ValidRedirectURL(response.URL) || response.Amount != input.AmountIRR/AmountStepIRR {
 		return nil, gopay.NewProviderError(p.Name(), "create_payment", "invalid_response", status, gopay.ErrUpstreamUnavailable)
 	}
-	return &gopay.CreatePaymentOutput{
+	return &gopay.Payment{Provider: p.Name(), OrderID: input.OrderID, AmountIRR: input.AmountIRR,
 		PaymentID:   code,
-		RedirectURL: "https://payping.ir/v2/pay/gotoipg/" + code,
-		Raw:         raw,
+		RedirectURL: response.URL,
 	}, nil
 }
 
-// VerifyPayment confirms a PayPing payment using the callback's refid and the original amount.
-func (p *Provider) VerifyPayment(ctx context.Context, input gopay.VerifyPaymentInput) (*gopay.VerifyPaymentOutput, error) {
-	if strings.TrimSpace(input.CallbackReference) == "" || input.Amount <= 0 {
-		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "missing_reference_or_amount", 0, gopay.ErrInvalidRequest)
+// VerifyPayment confirms v3 paymentCode, paymentRefId, order and original amount.
+func (p *Provider) VerifyPayment(ctx context.Context, input gopay.Payment, cb gopay.Callback) (*gopay.Verification, error) {
+	if err := gopay.ValidatePayment(p.Name(), input, cb); err != nil {
+		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "invalid_input", 0, err)
 	}
-	request := map[string]any{"refId": input.CallbackReference, "amount": input.Amount}
-	var response struct {
-		RefID  json.RawMessage `json:"refid"`
-		CardNo json.RawMessage `json:"cardno"`
+	if (cb.OrderID != "" && cb.OrderID != input.OrderID) || (cb.PaymentID != "" && cb.PaymentID != input.PaymentID) || input.OrderID == "" || cb.Reference == "" || input.AmountIRR%AmountStepIRR != 0 || input.AmountIRR/AmountStepIRR > math.MaxInt32 {
+		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "callback_mismatch", 0, gopay.ErrInvalidRequest)
 	}
-	status, raw, err := httpjson.Post(ctx, p.client, p.baseURL+"/v2/pay/verify", p.headers(), request, &response)
+	refID, err := strconv.ParseInt(cb.Reference, 10, 64)
+	if err != nil || refID <= 0 {
+		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "invalid_reference", 0, gopay.ErrInvalidRequest)
+	}
+	request := map[string]any{"paymentCode": input.PaymentID, "paymentRefId": refID, "amount": input.AmountIRR / AmountStepIRR}
+	var response verifyResponse
+	status, raw, err := httpjson.Post(ctx, p.client, p.baseURL+"/v3/pay/verify", p.headers(), request, &response)
+	if status == http.StatusAccepted || status == http.StatusBadGateway {
+		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "processing", status, gopay.ErrUpstreamUnavailable)
+	}
 	if err != nil {
 		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "request_failed", status, err)
 	}
-	if status >= http.StatusBadRequest {
+	already := false
+	if status == http.StatusConflict {
+		var conflict struct {
+			MetaData struct {
+				Code    int            `json:"code"`
+				Message verifyResponse `json:"message"`
+			} `json:"metaData"`
+		}
+		if json.Unmarshal(raw, &conflict) == nil && conflict.MetaData.Code == 110 {
+			response = conflict.MetaData.Message
+			already = true
+		}
+	}
+	if status != http.StatusOK && !already {
 		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "http_error", status, httpjson.VerifyStatusError(status))
 	}
-	transactionID := httpjson.ScalarString(response.RefID)
-	if transactionID == "" {
-		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "invalid_response", status, gopay.ErrUpstreamUnavailable)
+	if response.Code != input.PaymentID || response.ClientRefID != input.OrderID || response.Amount != input.AmountIRR/AmountStepIRR || response.RefID != refID {
+		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "response_mismatch", status, gopay.ErrVerificationFailed)
 	}
-	return &gopay.VerifyPaymentOutput{
-		TransactionID: transactionID,
-		CardPan:       httpjson.ScalarString(response.CardNo),
-		Raw:           raw,
-	}, nil
+	if response.BusinessWage < 0 || response.BusinessWage > math.MaxInt64/AmountStepIRR {
+		return nil, gopay.NewProviderError(p.Name(), "verify_payment", "invalid_fee", status, gopay.ErrUpstreamUnavailable)
+	}
+	return &gopay.Verification{TransactionID: strconv.FormatInt(response.RefID, 10), AlreadyVerified: already, CardPan: response.CardNumber, FeeIRR: response.BusinessWage * AmountStepIRR}, nil
+}
+
+type verifyResponse struct {
+	Amount       int64  `json:"amount"`
+	Code         string `json:"code"`
+	ClientRefID  string `json:"clientRefId"`
+	RefID        int64  `json:"paymentRefId"`
+	CardNumber   string `json:"cardNumber"`
+	BusinessWage int64  `json:"businessWage"`
+}
+
+// ParseCallback accepts the current v3 status/data form and the older direct v3
+// form. Amounts in either callback are deliberately ignored.
+func (p *Provider) ParseCallback(r *http.Request) (*gopay.Callback, error) {
+	form, err := callback.Form(r)
+	if err != nil {
+		return nil, err
+	}
+	statusText := form.Get("status")
+	if statusText == "" {
+		statusText = form.Get("Status")
+	}
+	if statusText != "1" && statusText != "0" && statusText != "-1" {
+		return nil, gopay.ErrInvalidRequest
+	}
+	result := &gopay.Callback{Status: gopay.CallbackPending}
+	if statusText != "1" {
+		result.Status = gopay.CallbackCanceled
+	}
+	if data := form.Get("data"); data != "" {
+		var payload struct {
+			PaymentCode string          `json:"paymentCode"`
+			ClientRefID string          `json:"clientRefId"`
+			RefID       json.RawMessage `json:"paymentRefId"`
+		}
+		if json.Unmarshal([]byte(data), &payload) != nil {
+			return nil, gopay.ErrInvalidRequest
+		}
+		result.PaymentID, result.OrderID, result.Reference = payload.PaymentCode, payload.ClientRefID, httpjson.ScalarString(payload.RefID)
+	} else {
+		result.PaymentID, result.OrderID, result.Reference = form.Get("PaymentCode"), form.Get("ClientRefId"), form.Get("PaymentRefId")
+	}
+	if result.Status == gopay.CallbackPending {
+		ref, err := strconv.ParseInt(result.Reference, 10, 64)
+		if err != nil || ref <= 0 {
+			return nil, gopay.ErrInvalidRequest
+		}
+	}
+	return result, nil
 }
 
 func (p *Provider) headers() http.Header {
